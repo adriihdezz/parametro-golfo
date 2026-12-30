@@ -51,15 +51,32 @@ def digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def rows(count, lang_weights):
+def rows(count):
     p = hf_hub_download(DATA, "data/train-00000-of-00004.parquet", repo_type="dataset", revision=REV)
     if digest(p) != "1d67b287089091adb14c48a472801acd46a59b09dc51af12b0ce28c0feacd766":
         raise ValueError("Parquet incorrecto")
     batch = next(pq.ParquetFile(p).iter_batches(batch_size=count, columns=["tokens", "lang"]))
     toks = torch.from_numpy(batch.column(0).flatten().to_numpy().reshape(count, T + 1).astype("int32"))
-    langs = batch.column(1).to_pylist()
-    weights = torch.tensor([lang_weights[lang] for lang in langs], dtype=torch.float32)
-    return toks, weights
+    lang_map = {"es": 0, "ca": 1, "gl": 2, "eu": 3}
+    lang_ids = torch.tensor([lang_map[lang] for lang in batch.column(1).to_pylist()], dtype=torch.uint8)
+    return toks, lang_ids
+
+
+def step_row_weights(lang_ids, step, steps, lang_weights, ramp_start, ramp_end):
+    prog = step / max(steps, 1)
+    if prog <= ramp_start:
+        alpha = 0.0
+    elif prog >= ramp_end:
+        alpha = 1.0
+    else:
+        alpha = (prog - ramp_start) / max(ramp_end - ramp_start, 1e-6)
+    targets = torch.tensor([
+        1.0 + alpha * (lang_weights["es"] - 1.0),
+        1.0 + alpha * (lang_weights["ca"] - 1.0),
+        1.0 + alpha * (lang_weights["gl"] - 1.0),
+        1.0 + alpha * (lang_weights["eu"] - 1.0),
+    ], dtype=torch.float32)
+    return targets[lang_ids.long()]
 
 
 def param_counts(model):
@@ -86,8 +103,6 @@ def budget(model, opt, batch=40, micro=None):
     lookup = model.tokens.weight.numel()
     if model.pairs is not None:
         lookup += model.pairs.weight.numel()
-    if model.pairs2 is not None:
-        lookup += model.pairs2.weight.numel()
     ns, scalar = opt.costs()
     adam = sum(p.numel() for group in opt.adam.param_groups for p in group["params"])
     allowance = layers * (256 * d + 16 * (c.shared_size + c.top_k * c.expert_size)
@@ -116,18 +131,18 @@ def budget(model, opt, batch=40, micro=None):
     )
 
 
-def make_cfg(net, opt, *, seed, batch_size, micro, steps, cuts, compile_attn, gamma, lang_weights):
+def make_cfg(net, opt, *, seed, batch_size, micro, steps, cuts, compile_attn, gamma, lang_weights, ramp_start, ramp_end):
     c = net.config
     return dict(
         arquitectura="cauce-moe-lang", semilla=seed, lote=batch_size, micro=micro, contexto=T, pasos=steps,
         compilar=compile_attn, gpus=opt.world, torch=str(torch.__version__),
         checkpoints={f"ck_{p:03d}": step for step, p in cuts.items()},
         capas=c.num_hidden_layers, ancho=c.hidden_size, cabezas=c.num_attention_heads, kv_cabezas=c.num_key_value_heads,
-        xsa=c.xsa, gated=c.gated, value_residual=c.value_residual, unet_skips=c.unet_skips,
+        canon_conv=c.canon_conv, xsa=c.xsa, gated=c.gated, value_residual=c.value_residual, unet_skips=c.unet_skips,
         shared_size=c.shared_size, num_experts=c.num_experts, top_k=c.top_k, expert_size=c.expert_size,
-        pointer_heads=c.pointer_heads, pointer_dim=c.pointer_dim, pairs=c.pairs, pairs2=c.pairs2,
+        pointer_heads=c.pointer_heads, pointer_dim=c.pointer_dim, pairs=c.pairs,
         aux_loss_coef=c.aux_loss_coef, z_loss_coef=c.z_loss_coef, router_gamma=gamma,
-        pesos_idioma=lang_weights,
+        pesos_idioma=lang_weights, rampa_inicio=ramp_start, rampa_fin=ramp_end,
         optimizador="normuon-v5-adamw", lr_muon=opt.lr_muon, wd_muon=opt.wd_muon,
         ns_trunk=opt.ns_trunk, ns_experts=opt.ns_experts, strength=opt.strength,
         beta2=opt.beta2, adapt=opt.adapt, grad_stats=opt.grad_stats, refine=opt.refine, grupo_qk=opt.qk_group,
@@ -226,7 +241,7 @@ def sync_router(net, world, gamma, log):
 
 
 def train(out, *, seed=101, batch_size=40, micro=None, stop=None, compile_attn=True, gamma=0.01,
-          lang_weights=None, model_cfg=None, opt_cfg=None, plan_only=False, resume_every=1250, tmp_dir=None):
+          lang_weights=None, ramp_start=0.35, ramp_end=0.70, model_cfg=None, opt_cfg=None, plan_only=False, resume_every=1250, tmp_dir=None):
     world = int(os.environ.get("WORLD_SIZE", "1"))
     local = int(os.environ.get("LOCAL_RANK", "0"))
     _, steps, cuts = plan(batch_size, world)
@@ -234,14 +249,15 @@ def train(out, *, seed=101, batch_size=40, micro=None, stop=None, compile_attn=T
     stop = steps if stop is None else stop
     if not 1 <= stop <= steps or resume_every < 1 or not 0 <= gamma < math.inf:
         raise ValueError("--hasta, --resume-every o --router-gamma invalido")
-    lang_weights = lang_weights or {"es": 0.68, "ca": 1.62, "gl": 1.62, "eu": 1.62}
+    lang_weights = lang_weights or {"es": 0.75, "ca": 1.50, "gl": 1.50, "eu": 1.50}
     config = CauceMoELangConfig(**(model_cfg or {}))
     options = dict(batch=batch_size, seed=seed, world=world, **(opt_cfg or {}))
     with torch.device("meta"):
         model = CauceMoELangLM(config)
         optimizer = NorMuonV5MoE(model, **options)
         cfg = make_cfg(model, optimizer, seed=seed, batch_size=batch_size, micro=micro, steps=steps,
-                       cuts=cuts, compile_attn=compile_attn, gamma=gamma, lang_weights=lang_weights)
+                       cuts=cuts, compile_attn=compile_attn, gamma=gamma, lang_weights=lang_weights,
+                       ramp_start=ramp_start, ramp_end=ramp_end)
     if plan_only:
         cfg.update(salida=str(out), hasta=stop, resume_every=resume_every)
         if int(os.environ.get("RANK", "0")) == 0:
@@ -305,7 +321,7 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
         print(json.dumps(cfg), flush=True)
     if world > 1:
         dist.barrier()
-    data, row_w = rows(stop * batch_size, cfg["pesos_idioma"]) if start < stop else (None, None)
+    data, lang_ids = rows(stop * batch_size) if start < stop else (None, None)
     t0 = time.monotonic() - elapsed
     with log.open("a", buffering=1, encoding="utf-8") if main_rank else contextlib.nullcontext() as stream:
         for i in range(start, stop):
@@ -314,7 +330,8 @@ def run_training(out, config, options, cfg, cuts, stop, local, resume_every, tmp
             logging = step <= 3 or step % 25 == 0 or save
             net.zero_grad(set_to_none=True)
             sl = slice(i * batch_size, step * batch_size)
-            losses = backward_step(forward, data[sl], row_w[sl], cfg["micro"],
+            rw = step_row_weights(lang_ids[sl], step, steps, cfg["pesos_idioma"], cfg["rampa_inicio"], cfg["rampa_fin"])
+            losses = backward_step(forward, data[sl], rw, cfg["micro"],
                                    rank, world, device, bf16, cfg["aux_loss_coef"])
             grad = torch.nn.utils.clip_grad_norm_(net.parameters(), 1., error_if_nonfinite=logging)
             lr = opt.step(i, steps)
@@ -370,11 +387,12 @@ def main(argv=None):
     ap.add_argument("--kv-heads", type=int, default=4)
     ap.add_argument("--pointer-heads", type=int, default=4)
     ap.add_argument("--pointer-dim", type=int, default=32)
-    ap.add_argument("--pairs", type=int, default=65521)
-    ap.add_argument("--pairs2", type=int, default=65519)
-    ap.add_argument("--z-loss", type=float, default=1e-4)
-    ap.add_argument("--peso-es", type=float, default=0.68)
-    ap.add_argument("--peso-coof", type=float, default=1.62)
+    ap.add_argument("--pairs", type=int, default=65536)
+    ap.add_argument("--z-loss", type=float, default=0.0)
+    ap.add_argument("--peso-es", type=float, default=0.75)
+    ap.add_argument("--peso-coof", type=float, default=1.50)
+    ap.add_argument("--rampa-inicio", type=float, default=0.35)
+    ap.add_argument("--rampa-fin", type=float, default=0.70)
     ap.add_argument("--lr-muon", type=float, default=0.010)
     ap.add_argument("--wd-muon", type=float, default=0.02)
     ap.add_argument("--ns-trunk", type=int, default=5)
@@ -396,7 +414,7 @@ def main(argv=None):
         num_experts=args.num_experts, top_k=args.top_k, expert_size=args.expert_size,
         shared_size=args.shared_size, num_key_value_heads=args.kv_heads,
         pointer_heads=args.pointer_heads, pointer_dim=args.pointer_dim,
-        pairs=args.pairs, pairs2=args.pairs2,
+        pairs=args.pairs,
         aux_loss_coef=args.aux_loss, z_loss_coef=args.z_loss,
     )
     opt_cfg = dict(
@@ -409,7 +427,8 @@ def main(argv=None):
         args.salida or ROOT / f"resultados/cauce-moe-lang/s{args.semilla}",
         seed=args.semilla, batch_size=args.lote, micro=args.micro, stop=args.hasta,
         compile_attn=not args.sin_compilar, gamma=args.router_gamma,
-        lang_weights=lang_weights, model_cfg=model_cfg, opt_cfg=opt_cfg,
+        lang_weights=lang_weights, ramp_start=args.rampa_inicio, ramp_end=args.rampa_fin,
+        model_cfg=model_cfg, opt_cfg=opt_cfg,
         plan_only=args.plan, resume_every=args.resume_every, tmp_dir=args.tmp_dir,
     )
 

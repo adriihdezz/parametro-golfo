@@ -99,15 +99,17 @@ class NorMuonV5MoE:
                 e, m, n = p.shape
                 key = ("expert", (m, n), e)
                 self.groups.setdefault(key, []).append(p)
-            elif name.startswith("layers.") and p.ndim == 2 and not name.endswith("moe.router.weight"):
+            elif name.startswith("layers.") and p.ndim == 2 and not name.endswith(("moe.router.weight", "canon_a.w", "canon_c.w")):
                 kind = "q_proj" if name.endswith(".q_proj.weight") else "trunk"
                 key = (kind, tuple(p.shape), 1)
                 self.groups.setdefault(key, []).append(p)
             else:
                 if name == "tokens.weight":
                     rates = (.007, .1)
-                elif name in ("pairs.weight", "pairs2.weight"):
+                elif name == "pairs.weight":
                     rates = (.006, .08)
+                elif name.endswith(("canon_a.w", "canon_c.w")):
+                    rates = (.008, .0)
                 elif name.endswith("moe.router.weight"):
                     rates = (.001, .01)
                 elif p.ndim == 2:

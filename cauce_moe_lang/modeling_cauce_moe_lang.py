@@ -1,4 +1,4 @@
-"""Variante de Cauce MoE con doble tabla coprima de bigramas, z_loss y ponderacion por idioma."""
+"""Variante de Cauce MoE con CanonConv causal, mayor capacidad MoE y rampa de pesos por idioma."""
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -14,9 +14,9 @@ class CauceMoELangConfig(PretrainedConfig):
             vocab_size=16384, hidden_size=768, num_hidden_layers=12,
             num_attention_heads=12, num_key_value_heads=4, head_dim=64,
             shared_size=896, num_experts=16, top_k=2, expert_size=672,
-            pointer_heads=4, pointer_dim=32, pairs=65521, pairs2=65519,
-            aux_loss_coef=0.01, z_loss_coef=1e-4,
-            xsa=True, gated=True, value_residual=True, unet_skips=True,
+            pointer_heads=4, pointer_dim=32, pairs=65536,
+            aux_loss_coef=0.01, z_loss_coef=0.0,
+            canon_conv=True, xsa=True, gated=True, value_residual=True, unet_skips=True,
             max_position_embeddings=1000, bos_token_id=0, eos_token_id=1,
             use_cache=False, tie_word_embeddings=False,
         ) | kw))
@@ -25,9 +25,8 @@ class CauceMoELangConfig(PretrainedConfig):
                      "expert_size", "pointer_heads", "pointer_dim", "max_position_embeddings"):
             if type(getattr(self, name)) is not int or getattr(self, name) < 1:
                 raise ValueError(f"{name} debe ser un entero positivo")
-        for name in ("pairs", "pairs2"):
-            if type(getattr(self, name)) is not int or getattr(self, name) < 0:
-                raise ValueError(f"{name} debe ser un entero no negativo")
+        if type(self.pairs) is not int or self.pairs < 0:
+            raise ValueError("pairs debe ser un entero no negativo")
         for name in ("aux_loss_coef", "z_loss_coef"):
             val = getattr(self, name)
             if type(val) not in (int, float) or not 0 <= val < float("inf"):
@@ -47,6 +46,22 @@ def norm(x):
 def rotate(x, cos, sin):
     a, b = norm(x).chunk(2, -1)
     return torch.cat((a * cos - b * sin, b * cos + a * sin), -1)
+
+
+class CanonConv(nn.Module):
+    """Convolucion causal depthwise de ventana 4 reiniciada en fronteras de documento."""
+
+    def __init__(self, d):
+        super().__init__()
+        self.w = nn.Parameter(torch.zeros(4, d))
+
+    def forward(self, x, same1, same2, same3):
+        w = self.w.to(x.dtype)
+        t = x.size(1)
+        x1 = F.pad(x[:, :-1], (0, 0, 1, 0)) * same1 if t > 1 else torch.zeros_like(x)
+        x2 = F.pad(x[:, :-2], (0, 0, 2, 0)) * same2 if t > 2 else torch.zeros_like(x)
+        x3 = F.pad(x[:, :-3], (0, 0, 3, 0)) * same3 if t > 3 else torch.zeros_like(x)
+        return x + x * w[0] + x1 * w[1] + x2 * w[2] + x3 * w[3]
 
 
 def dispatch_experts(rows, counts, up, down):
@@ -119,6 +134,8 @@ class Block(nn.Module):
         self.head_dim = c.head_dim
         self.kv_dim = self.kv_heads * self.head_dim
         self.xsa = c.xsa
+        self.canon_a = CanonConv(d) if c.canon_conv else None
+        self.canon_c = CanonConv(d) if c.canon_conv else None
         self.q_proj = nn.Linear(d, d, False)
         self.k_proj = nn.Linear(d, self.kv_dim, False)
         self.v_proj = nn.Linear(d, self.kv_dim, False)
@@ -131,12 +148,14 @@ class Block(nn.Module):
         self.unet = nn.Parameter(torch.zeros(d)) if c.unet_skips and decoder else None
         self.moe = SparseMoE(c)
 
-    def attn_sublayer(self, x, start, v0, skip, cos, sin):
+    def attn_sublayer(self, x, start, v0, skip, cos, sin, same1, same2, same3):
         b, t, d = x.shape
         x = x + self.mix.to(x.dtype) * start
         if self.unet is not None and skip is not None:
             x = x + self.unet.to(x.dtype) * skip
         z = norm(x)
+        if self.canon_a is not None:
+            z = self.canon_a(z, same1, same2, same3)
         q = rotate(self.q_proj(z).view(b, t, self.heads, self.head_dim).transpose(1, 2), cos, sin) * self.gain.to(z.dtype)
         k = rotate(self.k_proj(z).view(b, t, self.kv_heads, self.head_dim).transpose(1, 2), cos, sin)
         v = self.v_proj(z).view(b, t, self.kv_heads, self.head_dim).transpose(1, 2)
@@ -160,9 +179,12 @@ class Block(nn.Module):
         x = x + self.proj(a.reshape(b, t, d))
         return x, v0
 
-    def forward(self, x, start, v0, skip, cos, sin, aux_losses=None):
-        x, v0 = self.attn_sublayer(x, start, v0, skip, cos, sin)
-        return x + self.moe(norm(x), aux_losses), v0
+    def forward(self, x, start, v0, skip, cos, sin, same1, same2, same3, aux_losses=None):
+        x, v0 = self.attn_sublayer(x, start, v0, skip, cos, sin, same1, same2, same3)
+        z = norm(x)
+        if self.canon_c is not None:
+            z = self.canon_c(z, same1, same2, same3)
+        return x + self.moe(z, aux_losses), v0
 
 
 class CauceMoELangLM(PreTrainedModel):
@@ -182,16 +204,10 @@ class CauceMoELangLM(PreTrainedModel):
         self.pointer_mix = nn.Linear(d, c.pointer_heads, False)
         self.gate = nn.Linear(d, 1, False)
         if c.pairs:
-            if c.pairs2:
-                self.pairs = nn.Embedding(c.pairs, 32)
-                self.pairs2 = nn.Embedding(c.pairs2, 32)
-            else:
-                self.pairs = nn.Embedding(c.pairs, 64)
-                self.pairs2 = None
+            self.pairs = nn.Embedding(c.pairs, 64)
             self.lexproj, self.lexgate = nn.Linear(64, d, False), nn.Linear(d, 1, False)
         else:
             self.pairs = None
-            self.pairs2 = None
         self.post_init()
         res_std = .02 / (2 * c.num_hidden_layers) ** .5
         for layer in self.layers:
@@ -244,21 +260,20 @@ class CauceMoELangLM(PreTrainedModel):
         if x.device.type != "meta" and torch.is_autocast_enabled(x.device.type):
             x = x.to(torch.get_autocast_dtype(x.device.type))
         x = norm(x)
+        eos = self.config.eos_token_id
         prev_x = F.pad(x[:, :-1], (0, 0, 1, 0))
-        x = x + self.lag.to(x.dtype) * prev_x * ids.ne(self.config.eos_token_id).unsqueeze(-1)
+        x = x + self.lag.to(x.dtype) * prev_x * ids.ne(eos).unsqueeze(-1)
         if self.config.pairs:
-            eos = self.config.eos_token_id
             prev = F.pad(ids[:, :-1], (1, 0), value=eos).masked_fill(ids.eq(eos), eos)
-            pair1 = ((prev * 64513) ^ (ids * 92821)) % self.config.pairs
-            if self.pairs2 is not None:
-                pair2 = ((prev * 53813) ^ (ids * 78233)) % self.config.pairs2
-                lex = torch.cat((self.pairs(pair1), self.pairs2(pair2)), dim=-1).to(x.dtype)
-            else:
-                lex = self.pairs(pair1).to(x.dtype)
-            extra = norm(self.lexproj(norm(lex)))
+            pair = ((prev * 64513) ^ (ids * 92821)) % self.config.pairs
+            extra = norm(self.lexproj(norm(self.pairs(pair).to(x.dtype))))
             x = x + extra * (self.lexgate(x) - 1.5).sigmoid()
         start = x
         cos, sin = phase.cos().to(x.dtype), phase.sin().to(x.dtype)
+        doc = ids.eq(eos).cumsum(-1)
+        same1 = F.pad((doc[:, 1:] == doc[:, :-1]).unsqueeze(-1), (0, 0, 1, 0)).to(x.dtype) if t > 1 else x.new_zeros((b, t, 1))
+        same2 = F.pad((doc[:, 2:] == doc[:, :-2]).unsqueeze(-1), (0, 0, 2, 0)).to(x.dtype) if t > 2 else x.new_zeros((b, t, 1))
+        same3 = F.pad((doc[:, 3:] == doc[:, :-3]).unsqueeze(-1), (0, 0, 3, 0)).to(x.dtype) if t > 3 else x.new_zeros((b, t, 1))
         v0 = None
         half_layers = self.config.num_hidden_layers // 2
         skips = []
@@ -266,7 +281,7 @@ class CauceMoELangLM(PreTrainedModel):
             if self.config.unet_skips and 0 < i < half_layers:
                 skips.append(x)
             skip = skips.pop() if layer.unet is not None else None
-            x, v0 = layer(x, start, v0, skip, cos, sin, aux_losses)
+            x, v0 = layer(x, start, v0, skip, cos, sin, same1, same2, same3, aux_losses)
         x = norm(x)
 
         hp, dp = self.config.pointer_heads, self.config.pointer_dim
@@ -275,7 +290,6 @@ class CauceMoELangLM(PreTrainedModel):
         q = q.view(b, t, hp, dp).transpose(1, 2)
         key = key.view(b, t, hp, dp).transpose(1, 2)
         score = (norm(q) @ norm(key).mT).float() * (dp ** -0.5) * self.pointer_temp.float()
-        doc = ids.eq(self.config.eos_token_id).cumsum(-1)
         allowed = (doc[:, :, None] == doc[:, None, :]).tril().unsqueeze(1)
         copy_heads = score.masked_fill(~allowed, -torch.inf).softmax(-1)
         mix = self.pointer_mix(x).float().softmax(-1)
